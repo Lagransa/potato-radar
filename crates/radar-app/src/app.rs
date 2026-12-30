@@ -2022,19 +2022,29 @@ impl Radar {
         self.clock_sync.map_or(self.now, |(base, at)| base + at.elapsed().as_secs_f64())
     }
 
-    /// Draws the mini window anew, if anything on it changed.
-    fn sync_mini(&self) {
-        let Some(win) = &self.mini_win else { return };
-        let mini = View {
-            prefs: self.view.prefs,
+    /// Size the window for the head alone between battles, even on first placement.
+    /// Only the copy loses its bands. The next roster gets the current layout back.
+    fn mini_view(&self, scale: f32) -> View {
+        let mut prefs = self.view.prefs;
+        if !self.fighting() && self.live.past.is_none() {
+            prefs.mini.fill(None);
+        }
+        View {
+            prefs,
             locked: self.saved.locked,
             hover: self.mini_hover,
             fx: self.view.fx,
             update: self.view.update,
-            size: (self.saved.mini_width(), view::mini_size(&self.view.prefs.mini).1),
-            scale: win.scale_now(),
+            size: (self.saved.mini_width(), view::mini_size(&prefs.mini).1),
+            scale,
             ..Default::default()
-        };
+        }
+    }
+
+    /// Draws the mini window anew, if anything on it changed.
+    fn sync_mini(&self) {
+        let Some(win) = &self.mini_win else { return };
+        let mini = self.mini_view(win.scale_now());
         let page = view::mini(&self.live, &mini, self.measure.as_ref());
         win.set_content_height(page.wanted);
         let every = if self.view.fx.alert.min(self.view.fx.sinker) < view::ALERT_PULSE.0 {
@@ -2051,8 +2061,8 @@ impl Radar {
     /// The mini window as it was left. One that cannot be made counts as closed: 小窗 in the tab bar tries again.
     fn open_mini(&mut self) {
         let Some((post, waker)) = self.post.clone() else { return };
-        let high = view::mini_size(&self.view.prefs.mini).1;
-        self.mini_win = MiniWin::open(self.saved.mini_pos, (self.saved.mini_width(), high), self.saved.mini_scale(), self.view.ui_scale, post, waker);
+        let scale = self.saved.mini_scale();
+        self.mini_win = MiniWin::open(self.saved.mini_pos, self.mini_view(scale).size, scale, self.view.ui_scale, post, waker);
         self.sync_mini();
         match &self.mini_win {
             Some(win) => win.show(self.saved.locked),

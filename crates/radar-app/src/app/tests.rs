@@ -3690,6 +3690,60 @@ fn m5_zoomed_tick_and_mini_preserve_last_framed_size() {
     assert_eq!((r.saved.width, r.saved.height), (1000.0, Some(640.0)));
 }
 
+#[test]
+fn mini_folds_between_battles_without_changing_the_layout() {
+    use crate::view::tests::{fixture, play};
+    use kit::scene::Kind;
+
+    let bands = [Some(Band::Goal), None, Some(Band::Alert), None, None, None, None];
+    let head = view::mini_size(&[None; Band::MOST]).1;
+    let full = view::mini_size(&bands).1;
+    for locked in [false, true] {
+        let saved = Saved { locked, mini_width: Some(view::MINI_MIN_W), ..Default::default() };
+        let mut r = Radar::bare(0, Box::new(Flat), channel().1, None, saved);
+        r.view.prefs.mini = bands;
+        let check = |r: &Radar, h: f32| {
+            let v = r.mini_view(1.5);
+            let p = view::mini(&r.live, &v, &Flat);
+            assert_eq!(v.size, (view::MINI_MIN_W, h));
+            assert_eq!((p.wanted, p.scene.height), (h, h));
+            assert_eq!(p.hits.len(), if locked { 1 } else { 2 });
+            assert_eq!(p.hits[0].1, Hit::Lock);
+            if !locked {
+                assert_eq!(p.hits[1].1, Hit::MiniClose);
+            }
+            assert!(p.hits.iter().all(|(rect, _)| rect.bottom() <= head));
+            p.scene.items.iter().filter_map(|i| match &i.kind {
+                Kind::Text { text, .. } | Kind::Styled { text, .. } => Some(text.to_string()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(check(&r, head), ["等待对局"]);
+        r.view.update = Update::Found;
+        assert_eq!(check(&r, head), ["等待对局", "有新版，打开大窗更新"]);
+        r.live.battle = Some(fixture());
+        check(&r, full); // roster before the first frame
+        play(&mut r.live);
+        check(&r, full);
+        r.live.ended = true;
+        r.live.review = None;
+        assert_eq!(check(&r, head), ["已结束", "有新版，打开大窗更新"]);
+        r.view.update = Update::Latest;
+        r.live.battle.as_mut().unwrap().mode = "pve".into();
+        assert_eq!(check(&r, head), ["已结束"]); // no map in place of the result
+        r.live.review = Some(crate::review::Review { result: Some(crate::battle::Outcome::Win), ..Default::default() });
+        assert_eq!(check(&r, head), ["胜"]);
+        assert_eq!(r.view.prefs.mini, bands);
+        r.live = Model { battle: Some(fixture()), ..Default::default() };
+        assert_eq!(r.mini_view(1.5).prefs.mini, bands);
+        check(&r, full);
+        // A deliberately empty layout still shows the live figure.
+        play(&mut r.live);
+        r.view.prefs.mini.fill(None);
+        assert!(check(&r, head).iter().any(|s| s.ends_with('%')));
+    }
+}
+
 /// Its place, size and lock are as they were left, over a close and a restart.
 #[test]
 fn the_mini_window_is_kept_in_ui_json() {

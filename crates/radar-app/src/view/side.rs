@@ -98,13 +98,16 @@ fn figure(m: &Model) -> String {
     }
     pct(display_chance_now(m).map(|p| p * 100.0), 0)
 }
+fn settled_title(m: &Model) -> (&'static str, Side) {
+    m.review.as_ref().and_then(|r| r.result).map_or(("已结束", Side::Even), outcome)
+}
 /// How the battle stands, in words: by the big figure.
 fn now(m: &Model) -> (&'static str, Side) {
     match &m.battle {
         None => ("等待对局", Side::Even),
         Some(b) if b.allies_only() => ("我方", Side::Even),
         // won or lost, once the results are in
-        _ if m.ended => m.review.as_ref().and_then(|r| r.result).map_or(("已结束", Side::Even), outcome),
+        _ if m.ended => settled_title(m),
         _ if unforecast(m) => ("不预判", Side::Even),
         _ => match opening_lean(m) {
             Some(o) => (lean_word(o.without), lean_score(o.without).1),
@@ -687,16 +690,20 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
         v
     };
     let mut pen = Pen::new(v, measure);
+    // With no bands outside a battle, keep the result and any update in the head.
+    // A player can also pick zero bands in battle and still wants the live figure.
+    let folded = m.past.is_none() && (m.battle.is_none() || m.ended) && v.prefs.mini.iter().all(Option::is_none);
     let (text, side) = match m.past {
         Some((Some(o), _)) => outcome(o),
         Some((None, _)) => ("已结束", Side::Even),
+        None if folded && m.ended => settled_title(m),
         None => now(m),
     };
     let (pad, gap) = (4.0, 2.0);
     let (x, right, band_w) = (pad + 10.0, v.size.0 - pad - 10.0, v.size.0 - 2.0 * pad);
     let white = |size, weight| (size, weight, WHITE);
     let (rows, summary) = mini_rows(m, v, &pen, right - x - 21.);
-    let main = m.battle.as_ref().filter(|b| !b.allies_only()).map(|_| figure(m));
+    let main = m.battle.as_ref().filter(|b| !folded && !b.allies_only()).map(|_| figure(m));
     let at = x + main.as_ref().map_or(0., |p| pen.width(p, white(32., 600)) + 8.);
     let lock = right - 16.;
     let room = (lock - if v.locked { 0. } else { 27. } - 6. - at).max(0.);
@@ -740,7 +747,14 @@ pub fn mini(m: &Model, v: &View, measure: &dyn TextMeasure) -> Page {
         }
         pen.hit(close, Hit::MiniClose);
     }
-    if let Some(b) = allies {
+    if folded {
+        if v.update == Update::Found {
+            pen.ell(text, at, pad + 3. + base(17., 14.), room, Align::Left, white(14., 700));
+            pen.ell("有新版，打开大窗更新", at, pad + 23. + base(17., note.0), room, Align::Left, note);
+        } else {
+            pen.ell(text, at, pad + base(head, 16.), room, Align::Left, white(16., 600));
+        }
+    } else if let Some(b) = allies {
         pen.ell(&map_name(&b.map, pen.maps), at, pad + base(head, 16.0), room, Align::Left, white(16.0, 600));
     } else {
         if let Some(s) = &summary {
