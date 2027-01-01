@@ -1,0 +1,51 @@
+name: PR39 Windows playtest
+on:
+  push:
+    branches: ['test/pr39-v020-r2']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.repository == 'Lagransa/potato-radar' && github.ref == 'refs/heads/test/pr39-v020-r2'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Check Windows Rust toolchain
+        run: |
+          rustc -vV
+          cargo -V
+      - name: Run mini window tests and check the five new regressions
+        shell: pwsh
+        run: |
+          cargo test --locked -p radar-app mini -- --test-threads=1 | Tee-Object -FilePath results.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($test in @('mini_returns_to_the_bottom_until_dragged_elsewhere', 'mini_expands_on_the_upper_monitor_even_when_more_of_it_would_land_below', 'mini_hidden_window_folds_back_after_a_roster_arrives_during_a_drag', 'mini_folds_between_battles_without_changing_the_layout', 'mini_late_settlement_and_next_roster_while_minimized')) {
+            if (!(Select-String -Path results.txt -SimpleMatch "$test ... ok" -Quiet)) { throw "Missing test $test" }
+          }
+      - name: Build test UI and isolated launcher
+        shell: pwsh
+        run: |
+          cargo build --locked -p radar-app --features msix
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path dist/run,dist/reports | Out-Null
+          & "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:exe /platform:x64 /codepage:65001 /r:System.Windows.Forms.dll /out:dist\run\Play39.exe playtest\Play39.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/debug/radar-app.exe dist/run/
+          Copy-Item LICENSE,LICENSE-EXCEPTION,playtest/00_Readme.txt,playtest/02_Play.cmd,playtest/Play39.cs dist/
+          Copy-Item results.txt dist/reports/tests.txt
+          "READY PR39-R2 msix" | Set-Content dist/run/status.txt -Encoding ascii
+          "Source  https://github.com/Lagransa/potato-radar/tree/$env:GITHUB_SHA" | Set-Content dist/source.txt -Encoding ascii
+          Get-FileHash dist/run/*.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Tee-Object -FilePath dist/SHA256.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Radar_PR39_R2_Windows
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error
