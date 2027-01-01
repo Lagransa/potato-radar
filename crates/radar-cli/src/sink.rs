@@ -1,3 +1,4 @@
+pub mod dual;
 use radar_joint::s120::{Error, Session};
 use serde_json::Value;
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -6,10 +7,40 @@ pub struct SinkRow {
     pub side: u8,
     pub side_rank: u8,
     pub probability: f64,
+    /// Text only. Eligibility, ordering and first appearances use probability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_probability: Option<f64>,
     pub sec: u32,
     pub alert: u64,
 }
+// A v2 client may go back to S120 in the middle of a battle. The two engines
+// number first appearances independently. Keep one numbering after that switch.
+#[derive(Default)]
+struct FirstReports {
+    seen: std::collections::HashMap<i64, u64>,
+    batch: u64,
+}
+impl FirstReports {
+    fn observe(&mut self, page: &[SinkRow]) {
+        for r in page {
+            self.seen.insert(r.account, r.alert);
+            self.batch = self.batch.max(r.alert);
+        }
+    }
+    fn resume(&mut self, rows: &mut [SinkRow], fresh_grid: bool) {
+        if self.seen.is_empty() { return; }
+        let next = self.batch + 1;
+        for r in rows {
+            let first = if fresh_grid && r.alert != 0 { next } else { 0 };
+            r.alert = *self.seen.entry(r.account).or_insert(first);
+            self.batch = self.batch.max(r.alert);
+        }
+    }
+}
+
 pub struct Sink {
+    reports: FirstReports,
+    pub(crate) dual: Option<dual::Runtime>,
     handle: Session,
     pending: Vec<Value>,
     display: Vec<SinkRow>,
@@ -18,12 +49,23 @@ pub struct Sink {
 impl Sink {
     pub fn new(region: &str, research: &Value) -> Result<Self, &'static str> {
         let data = serde_json::to_vec(&(region, research)).map_err(|_| "invalid")?;
-        Ok(Self { handle: Session::new(&data)?, pending: Vec::new(), display: Vec::new(), issued: 0 })
+        Ok(Self {
+            handle: Session::new(&data)?,
+            dual: dual::Runtime::open(region, research),
+            reports: FirstReports::default(),
+            pending: Vec::new(),
+            display: Vec::new(),
+            issued: 0,
+        })
     }
     pub fn stats(&mut self, updates: &[Value]) {
         self.pending.extend_from_slice(updates)
     }
     fn apply(&mut self, bytes: &[u8]) -> Result<bool, Error> {
+        #[cfg(test)]
+        if !bytes.is_empty() {
+            crate::joint::perf_tap::record_sink(bytes);
+        }
         let mut buf = [0; 2048];
         let result = self.handle.apply(bytes, &mut buf)?;
         self.issued = self.handle.issued();
@@ -40,11 +82,18 @@ impl Sink {
         self.apply(&b)
     }
     pub fn clear(&mut self) -> bool {
+        self.dual = None;
         self.apply(&[]).unwrap_or_else(|_| {
             let old = !self.display.is_empty();
             self.display.clear();
             old
         })
+    }
+    pub(crate) fn first_reports(&mut self, dual: Option<&dual::Projection>, rows: &mut [SinkRow], fresh_grid: bool) {
+        match dual {
+            Some(d) => self.reports.observe(&d.rows),
+            None => self.reports.resume(rows, fresh_grid),
+        }
     }
     pub fn rows(&self) -> Vec<SinkRow> {
         self.display.clone()
@@ -54,6 +103,53 @@ impl Sink {
 pub(crate) mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn sink_regions_keep_the_old_wire_rows_except_for_eu_text() {
+        if radar_model_sys::is_stub() { return; }
+        for (region, version) in [("CN", "15, 11, 0, 13699747"), ("NA", "15,11,0,13699633"), ("EU", "15,11,0,13699633")] {
+            let mut head = research(1);
+            let meta = &mut head["battle_meta"];
+            meta["game_version_xml"] = json!(version);
+            meta["region"] = json!(region.to_ascii_lowercase());
+            meta["service"] = json!("wg");
+            let mut s = Sink::new(region, &head).unwrap();
+            assert!(s.dual.is_none());
+            let mut seen = false;
+            for t in 0..=160 {
+                s.step(40.0 + t as f64, &live(1, t, &[100, 112]), &[], true).unwrap();
+                for row in s.rows() {
+                    let mut wire = json!(row);
+                    let display = wire.as_object_mut().unwrap().remove("display_probability");
+                    assert_eq!(display.is_some(), region == "EU");
+                    let legacy: SinkRow = serde_json::from_value(wire).unwrap();
+                    assert!(legacy.display_probability.is_none());
+                    assert_eq!(legacy.probability, row.probability);
+                    seen |= row.alert != 0;
+                }
+            }
+            assert!(seen, "{region}");
+            head["battle_meta"]["service"] = json!("lesta");
+            assert!(Sink::new(region, &head).is_err());
+            head["battle_meta"]["service"] = json!("wg");
+            head["battle_meta"]["region"] = json!("asia");
+            assert!(Sink::new(region, &head).is_err());
+        }
+    }
+
+    #[test]
+    fn feedback_dual_fallback_shares_first_reports() {
+        let row = |account, alert| SinkRow { account, alert, ..Default::default() };
+        let mut reports = FirstReports::default();
+        reports.observe(&[row(1, 2), row(2, 0)]);
+        let mut rows = [row(1, 8), row(2, 9), row(3, 1)];
+        reports.resume(&mut rows, true);
+        assert_eq!(rows.map(|r| r.alert), [2, 0, 3]);
+        reports.resume(&mut [row(4, 11)], false);
+        let mut rows = [row(4, 12), row(5, 7), row(6, 8)];
+        reports.resume(&mut rows, true);
+        assert_eq!(rows.map(|r| r.alert), [0, 4, 4]);
+    }
 
     /// 24 cruisers as the header has them, the enemy first in the raw order; account 100 + i in vehicle 1000 + i, ours the
     /// raw team `home`, the viewer the last of ours.

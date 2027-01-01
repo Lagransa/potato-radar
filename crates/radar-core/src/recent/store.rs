@@ -12,15 +12,57 @@ use std::time::SystemTime;
 /// (arena JSON, results packet or None while the battle is not over) of a replay file.
 pub type Reader<'a> = dyn Fn(&Path) -> Result<(Value, Option<Value>)> + 'a;
 
+/// Derived cache of skipped replay stamps beside `recent.jsonl`.
+const TRIED_FILE: &str = "recent-tried.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct FileStamp(u64, u64, u32);
+
+type TestStamp = (FileStamp, (Option<FileStamp>, Option<FileStamp>));
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TriedDisk {
+    columns: String,
+    entries: HashMap<PathBuf, FileStamp>,
+    #[serde(default)]
+    test_entries: HashMap<PathBuf, TestStamp>,
+}
+
+fn to_file_stamp((len, time): (u64, SystemTime)) -> Option<FileStamp> {
+    let d = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(FileStamp(len, d.as_secs(), d.subsec_nanos()))
+}
+
+fn replay_stamp(path: &Path) -> Option<FileStamp> {
+    file_stamp(path).and_then(to_file_stamp)
+}
+
+fn load_tried(recent_path: &Path) -> (HashMap<PathBuf, FileStamp>, HashMap<PathBuf, TestStamp>) {
+    let path = recent_path.with_file_name(TRIED_FILE);
+    if !crate::own::file(&path) {
+        return (HashMap::new(), HashMap::new());
+    }
+    let Ok(bytes) = std::fs::read(&path) else {
+        return (HashMap::new(), HashMap::new());
+    };
+    let Ok(disk) = serde_json::from_slice::<TriedDisk>(&bytes) else {
+        return (HashMap::new(), HashMap::new());
+    };
+    if disk.columns != digest::columns_fingerprint() {
+        return (HashMap::new(), HashMap::new());
+    }
+    (disk.entries, disk.test_entries)
+}
+
 pub struct Store {
     path: PathBuf,
     rows: Vec<Row>,
     unsaved: usize,
     retry_read: bool,
     /// Replays that gave no row, as they were (size, written): decrypting one again only helps once the game rewrites it.
-    tried: HashMap<PathBuf, (u64, SystemTime)>,
+    tried: HashMap<PathBuf, FileStamp>,
     /// Replays skipped as test ships, keyed with `(replay_stamp, (ships_extra_stamp, ships_testing_stamp))` so updating either file retries them.
-    tried_test: HashMap<PathBuf, ((u64, SystemTime), (Option<(u64, SystemTime)>, Option<(u64, SystemTime)>))>,
+    tried_test: HashMap<PathBuf, TestStamp>,
     /// Last `(path, size, mtime)` read for a row's log so Settler additions refresh `row.log`.
     log_seen: HashMap<String, LogStamp>,
     progress: Arc<Progress>,
@@ -43,18 +85,35 @@ impl Store {
     /// The rows in `path`; lines that do not parse are skipped, no file is no rows.
     pub fn open(path: PathBuf) -> Self {
         let rows = Self::read(&path);
+        let (tried, tried_test) = load_tried(&path);
         Self {
             path,
             retry_read: rows.is_err(),
             rows: rows.unwrap_or_default(),
             unsaved: 0,
-            tried: HashMap::new(),
-            tried_test: HashMap::new(),
+            tried,
+            tried_test,
             log_seen: HashMap::new(),
             progress: Arc::default(),
             seen: None,
             defs: None,
             held: Arc::default(),
+        }
+    }
+
+    fn save_tried(&self) {
+        let path = self.path.with_file_name(TRIED_FILE);
+        if !crate::own::absent(&path) && !crate::own::file(&path) {
+            return;
+        }
+        let disk = TriedDisk {
+            columns: digest::columns_fingerprint(),
+            entries: self.tried.clone(),
+            test_entries: self.tried_test.clone(),
+        };
+        match serde_json::to_string(&disk).map_err(std::io::Error::from).and_then(|text| crate::cache::replace(&path, text)) {
+            Ok(()) => {}
+            Err(e) => eprintln!("跳过录像缓存保存失败: {e}"),
         }
     }
 
@@ -153,15 +212,16 @@ impl Store {
         for dir in replay_dirs {
             replays(dir, &mut files);
         }
+        let existing: HashSet<PathBuf> = files.iter().cloned().collect();
         let replay_by_id: HashMap<String, PathBuf> = files.iter().filter_map(|f| Some((replay_id(f.file_name()?.to_str()?)?.to_string(), f.clone()))).collect();
         let extra_path = self.path.with_file_name("ships-extra.json");
-        let catalog_stamp = (file_stamp(&extra_path), file_stamp(&self.path.with_file_name("ships-testing.json")));
+        let catalog_stamp = (replay_stamp(&extra_path), replay_stamp(&self.path.with_file_name("ships-testing.json")));
         // only the replays to open count, so a sync with nothing new shows 0 / 0 rather than 0 / every replay
-        let todo: Vec<(PathBuf, (u64, SystemTime))> = files
+        let todo: Vec<(PathBuf, FileStamp)> = files
             .into_iter()
             .filter(|f| f.file_name().and_then(|n| n.to_str()).and_then(replay_id).is_some_and(|id| read_now(id, floor) && (!known.contains(id) || !noted(id))))
             .filter_map(|f| {
-                let now = file_stamp(&f)?;
+                let now = replay_stamp(&f)?;
                 (self.tried.get(&f) != Some(&now) && self.tried_test.get(&f) != Some(&(now, catalog_stamp))).then_some((f, now))
             })
             .collect();
@@ -169,6 +229,7 @@ impl Store {
         self.progress.total.store(todo.len(), Ordering::Relaxed);
         // a battle the player sails in a test ship is neither a row nor seen (`Catalog::plays_test_ship`)
         let catalog = crate::ships::Catalog::load_for(Some(extra_path), false);
+        let mut tried_dirty = false;
         for (file, now) in todo {
             let id = file.file_name().and_then(|n| n.to_str()).and_then(replay_id).unwrap_or_default();
             if !crate::history::is_id(id) {
@@ -178,6 +239,8 @@ impl Store {
             // the same battle can sit in two folders
             let has_row = known.contains(id);
             if has_row && noted(id) {
+                tried_dirty |= self.tried.remove(&file).is_some();
+                tried_dirty |= self.tried_test.remove(&file).is_some();
                 self.progress.done.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -185,18 +248,19 @@ impl Store {
                 Err(e) => {
                     self.progress.done.fetch_add(1, Ordering::Relaxed);
                     if !transient_io(&e) {
-                        self.tried.insert(file, now);
+                        tried_dirty |= self.tried.insert(file, now) != Some(now);
                     }
                     continue;
                 }
                 Ok((_, None)) => {
                     self.progress.done.fetch_add(1, Ordering::Relaxed);
-                    self.tried.insert(file, now);
+                    tried_dirty |= self.tried.insert(file, now) != Some(now);
                     continue;
                 }
                 Ok((arena, Some(_))) if catalog.plays_test_ship(&arena) => {
                     self.progress.done.fetch_add(1, Ordering::Relaxed);
-                    self.tried_test.insert(file, (now, catalog_stamp));
+                    let stamp = (now, catalog_stamp);
+                    tried_dirty |= self.tried_test.insert(file, stamp) != Some(stamp);
                     continue;
                 }
                 Ok((arena, Some(results))) => (arena, results),
@@ -221,12 +285,27 @@ impl Store {
             };
             self.progress.done.fetch_add(1, Ordering::Relaxed);
             if digested.is_none() && (!has_row || !noted) {
-                self.tried.insert(file, now);
+                tried_dirty |= self.tried.insert(file, now) != Some(now);
+            } else {
+                tried_dirty |= self.tried.remove(&file).is_some();
+                tried_dirty |= self.tried_test.remove(&file).is_some();
             }
             let Some(row) = digested else { continue };
             known.insert(row.id.clone());
             self.rows.push(row);
             self.unsaved += 1;
+        }
+        if !replay_dirs.is_empty() {
+            let before_t = self.tried.len();
+            self.tried.retain(|p, _| !replay_dirs.iter().any(|d| p.starts_with(d)) || existing.contains(p));
+            let before_tt = self.tried_test.len();
+            self.tried_test.retain(|p, _| !replay_dirs.iter().any(|d| p.starts_with(d)) || existing.contains(p));
+            if self.tried.len() != before_t || self.tried_test.len() != before_tt {
+                tried_dirty = true;
+            }
+        }
+        if tried_dirty {
+            self.save_tried();
         }
         // "pvp" too, and is told by the seen table, which has read every replay by now
         // rows an older version stored without 开局预判 from the log: read once more, the margin standing in where the
@@ -1335,6 +1414,129 @@ mod tests {
         start_unread(&data2, "20261219_000000").unwrap();
         assert!(crate::own::absent(&data2.join(UNREAD_BEFORE)));
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn tried_persists_across_restart_and_retries_on_file_change() {
+        let dir = temp("tried-persist");
+        let rep = dir.join("20261218_120000_x.wowsreplay");
+        std::fs::write(&rep, "running").unwrap();
+        let recent = dir.join("recent.jsonl");
+        let dirs = std::slice::from_ref(&dir);
+
+        let reads = Cell::new(0);
+        let unfinished = |_: &Path| -> Result<(Value, Option<Value>)> {
+            reads.set(reads.get() + 1);
+            Ok((arena("15,11,0,1"), None))
+        };
+        assert_eq!(Store::open(recent.clone()).sync_with(dirs, &dir, &unfinished).unwrap(), 0);
+        assert_eq!(reads.get(), 1);
+        assert!(dir.join(TRIED_FILE).is_file());
+
+        reads.set(0);
+        assert_eq!(Store::open(recent.clone()).sync_with(dirs, &dir, &unfinished).unwrap(), 0);
+        assert_eq!(reads.get(), 0, "skipped replay must not be re-decoded after restart");
+
+        std::fs::write(&rep, "running-updated").unwrap();
+        let finished = |_: &Path| -> Result<(Value, Option<Value>)> {
+            reads.set(reads.get() + 1);
+            Ok((arena("15,11,0,1"), Some(packet(1, 0, vec![player(1, 0, 0, true, 700.0)]))))
+        };
+        assert_eq!(Store::open(recent.clone()).sync_with(dirs, &dir, &finished).unwrap(), 1);
+        assert_eq!(reads.get(), 1);
+        let disk: TriedDisk = serde_json::from_slice(&std::fs::read(dir.join(TRIED_FILE)).unwrap()).unwrap();
+        assert!(disk.entries.is_empty(), "succeeded replay should be removed from tried cache");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tried_invalidates_when_columns_fingerprint_changes() {
+        let dir = temp("tried-cols");
+        let rep = dir.join("20261218_120000_x.wowsreplay");
+        std::fs::write(&rep, "running").unwrap();
+        let recent = dir.join("recent.jsonl");
+        let dirs = std::slice::from_ref(&dir);
+
+        let reads = Cell::new(0);
+        let unfinished = |_: &Path| -> Result<(Value, Option<Value>)> {
+            reads.set(reads.get() + 1);
+            Ok((arena("15,11,0,1"), None))
+        };
+        Store::open(recent.clone()).sync_with(dirs, &dir, &unfinished).unwrap();
+        assert_eq!(reads.get(), 1);
+
+        let tried_path = dir.join(TRIED_FILE);
+        let mut disk: Value = serde_json::from_slice(&std::fs::read(&tried_path).unwrap()).unwrap();
+        disk["columns"] = serde_json::json!("0000000000000000");
+        std::fs::write(&tried_path, serde_json::to_string(&disk).unwrap()).unwrap();
+
+        reads.set(0);
+        Store::open(recent).sync_with(dirs, &dir, &unfinished).unwrap();
+        assert_eq!(reads.get(), 1, "fingerprint change must retry skipped replay");
+        let updated: TriedDisk = serde_json::from_slice(&std::fs::read(&tried_path).unwrap()).unwrap();
+        assert_eq!(updated.columns, digest::columns_fingerprint());
+        assert_eq!(updated.entries.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tried_survives_empty_replay_dirs_sync_and_prunes_deleted_files() {
+        let dir = temp("tried-prune");
+        let replays_dir = dir.join("replays");
+        std::fs::create_dir_all(&replays_dir).unwrap();
+        let rep = replays_dir.join("20261218_120000_x.wowsreplay");
+        std::fs::write(&rep, "running").unwrap();
+        let recent = dir.join("recent.jsonl");
+
+        let unfinished = |_: &Path| -> Result<(Value, Option<Value>)> { Ok((arena("15,11,0,1"), None)) };
+        Store::open(recent.clone()).sync_with(std::slice::from_ref(&replays_dir), &dir, &unfinished).unwrap();
+        let tried_path = dir.join(TRIED_FILE);
+        let read_entries = || -> HashMap<PathBuf, FileStamp> {
+            serde_json::from_slice::<TriedDisk>(&std::fs::read(&tried_path).unwrap()).unwrap().entries
+        };
+        assert_eq!(read_entries().len(), 1);
+
+        // Empty replay_dirs (as backup.rs calls) must not prune cached entries.
+        Store::open(recent.clone()).sync_with(&[], &dir, &unfinished).unwrap();
+        assert_eq!(read_entries().len(), 1);
+
+        // Deleting the file and scanning its directory prunes the stale entry.
+        std::fs::remove_file(&rep).unwrap();
+        Store::open(recent).sync_with(std::slice::from_ref(&replays_dir), &dir, &unfinished).unwrap();
+        assert!(read_entries().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tried_test_persists_and_retries_on_catalog_change() {
+        let dir = temp("tried-test");
+        let rep = dir.join("20261218_120000_x.wowsreplay");
+        std::fs::write(&rep, "test-ship").unwrap();
+        let recent = dir.join("recent.jsonl");
+        let testing_file = dir.join("ships-testing.json");
+        std::fs::write(&testing_file, r#"["3248437232"]"#).unwrap();
+        let dirs = std::slice::from_ref(&dir);
+
+        let reads = Cell::new(0);
+        let test_battle = |_: &Path| -> Result<(Value, Option<Value>)> {
+            reads.set(reads.get() + 1);
+            let mut a = arena("15,11,0,1");
+            a["vehicles"] = serde_json::json!([{ "relation": 0, "shipId": 3248437232u64 }]);
+            Ok((a, Some(packet(1, 0, vec![player(1, 0, 0, true, 700.0)]))))
+        };
+        assert_eq!(Store::open(recent.clone()).sync_with(dirs, &dir, &test_battle).unwrap(), 0);
+        assert_eq!(reads.get(), 1);
+
+        reads.set(0);
+        assert_eq!(Store::open(recent.clone()).sync_with(dirs, &dir, &test_battle).unwrap(), 0);
+        assert_eq!(reads.get(), 0, "test-ship replay must stay skipped across restarts");
+
+        // Changing ships-testing.json invalidates tried_test and retries.
+        std::fs::write(&testing_file, r#"["3248437232","999"]"#).unwrap();
+        reads.set(0);
+        assert_eq!(Store::open(recent).sync_with(dirs, &dir, &test_battle).unwrap(), 0);
+        assert_eq!(reads.get(), 1, "catalog change must retry test-ship replay");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

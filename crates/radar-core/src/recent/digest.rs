@@ -97,6 +97,20 @@ fn version(arena: &Value) -> Option<String> {
     Some(arena["clientVersionFromExe"].as_str()?.split(',').take(2).collect::<Vec<_>>().join("."))
 }
 
+const COLUMNS_JSON: &str = include_str!("../../resources/results-columns.json");
+
+/// Short SHA-256 fingerprint of the embedded `results-columns.json` table.
+pub(crate) fn columns_fingerprint() -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    let hash = Sha256::digest(COLUMNS_JSON.as_bytes());
+    let mut out = String::with_capacity(16);
+    for b in &hash[..8] {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 struct Tables {
     exact: HashMap<String, Columns>,
     fallback: HashMap<String, Columns>,
@@ -105,7 +119,7 @@ struct Tables {
 fn tables() -> &'static Tables {
     static TABLES: OnceLock<Tables> = OnceLock::new();
     TABLES.get_or_init(|| {
-        let mut exact: HashMap<String, Columns> = serde_json::from_str(include_str!("../../resources/results-columns.json")).expect("results-columns.json");
+        let mut exact: HashMap<String, Columns> = serde_json::from_str(COLUMNS_JSON).expect("results-columns.json");
         let mut fallback = HashMap::with_capacity(exact.len());
         for (ver, cols) in &mut exact {
             cols.potential_known = is_wg_potential_version(ver, cols.own_full, cols.damage, cols.raw_exp);
