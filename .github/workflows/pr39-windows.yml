@@ -1,0 +1,54 @@
+name: PR39 Windows playtest
+on:
+  push:
+    branches: ['test/pr39-v021-r3']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.repository == 'Lagransa/potato-radar' && github.ref == 'refs/heads/test/pr39-v021-r3'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          path: src
+      - name: Exercise the local Windows build script with real Cargo
+        shell: pwsh
+        run: |
+          Copy-Item src/playtest/01_Build.cmd,src/playtest/02_Play.cmd,src/playtest/03_Preview.cmd,src/playtest/Play39.cs .
+          cmd.exe /d /c "01_Build.cmd <nul"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Content run/status.txt -Raw).Trim() -cne 'READY PR39-R3 msix') { throw 'Invalid status' }
+          if (!(Test-Path run/RadarUI-only.exe) -or !(Test-Path run/Play39.exe)) { throw 'Missing executables' }
+      - name: Check live updates and settlement messages
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
+          Push-Location src
+          cargo test --locked -p radar-app -p radar-cli poll_ -- --test-threads=1 | Tee-Object -FilePath ../reports/poll.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          foreach ($test in @('poll_initial_frames_and_incremental_frame_do_not_duplicate_and_accept_zero_clock','poll_settlement_uses_live_count')) {
+            if (!(Select-String -Path reports/poll.txt -SimpleMatch "$test ... ok" -Quiet)) { throw "Missing test $test" }
+          }
+      - name: Package the Windows test kit
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist/run,dist/reports | Out-Null
+          Copy-Item run/RadarUI-only.exe,run/Play39.exe,run/status.txt dist/run/
+          Copy-Item src/LICENSE,src/LICENSE-EXCEPTION,src/playtest/00_Readme.txt,02_Play.cmd,03_Preview.cmd,Play39.cs dist/
+          Copy-Item reports/tests.txt,reports/poll.txt dist/reports/
+          "Source  https://github.com/Lagransa/potato-radar/tree/$env:GITHUB_SHA" | Set-Content dist/source.txt -Encoding ascii
+          Get-FileHash dist/run/*.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Tee-Object -FilePath dist/SHA256.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: Radar_PR39_R3_Windows
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error
